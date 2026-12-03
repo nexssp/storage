@@ -5,7 +5,7 @@ go 1.27.4
 require (
 	github.com/alicebob/miniredis/v2 v2.40.0
 	github.com/jackc/pgx/v5 v5.13.0
-	github.com/nexssp/flow v0.111.0
+	github.com/nexssp/flow v0.114.0
 	github.com/nexssp/kernel v1.0.0
 	github.com/redis/go-redis/v9 v9.24.1
 	modernc.org/sqlite v1.64.0
