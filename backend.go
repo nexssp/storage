@@ -29,6 +29,7 @@ package storage
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -420,6 +421,29 @@ func AssertKV(inst Instance) (action.CacheLayer[any], error) {
 		return nil, Internalf("storage: instance of kind %q does not implement action.CacheLayer[any]", inst.Kind())
 	}
 	return layer, nil
+}
+
+// RawJSONKV is an optional KV capability for reading a stored JSON value without
+// decoding it into any. Returned bytes are detached from backend buffers;
+// missing or expired entries return hit=false. The caller is responsible for
+// validating and decoding the JSON value.
+type RawJSONKV interface {
+	GetRawJSON(ctx context.Context, key string) (json.RawMessage, bool, error)
+}
+
+// AssertRawJSONKV asserts that inst provides the optional raw-JSON KV capability.
+func AssertRawJSONKV(inst Instance) (RawJSONKV, error) {
+	if inst == nil {
+		return nil, BadRequest("storage: instance is required")
+	}
+	if inst.Kind() != KindKV {
+		return nil, BadRequestf("storage: instance is kind %q, expected %q", inst.Kind(), KindKV)
+	}
+	store, ok := inst.(RawJSONKV)
+	if !ok {
+		return nil, Internalf("storage: instance of kind %q does not support RawJSONKV", inst.Kind())
+	}
+	return store, nil
 }
 
 // AtomicKV is an optional KV capability for serialized single-key read/modify/write.

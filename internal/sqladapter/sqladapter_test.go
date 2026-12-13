@@ -1,11 +1,15 @@
 package sqladapter
 
 import (
+	"bytes"
 	"database/sql"
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/nexssp/kernel/xctx"
+	"github.com/nexssp/kernel/xerr"
 	_ "modernc.org/sqlite"
 
 	"github.com/nexssp/storage"
@@ -145,5 +149,129 @@ func TestSQLBackendRejectsOptionsUnusedByKind(t *testing.T) {
 				t.Fatal("expected unused option to be rejected")
 			}
 		})
+	}
+}
+
+func TestSQLiteGetRawJSONPreservesBytesAndGenericGet(t *testing.T) {
+	backend := NewBackend("sqlite", "sqlite", storage.KindKV, "path")
+	openedInstance, err := backend.Open(map[string]string{"path": filepath.Join(t.TempDir(), "raw-json.db")})
+	if err != nil {
+		t.Fatalf("open SQLite KV: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := openedInstance.Close(); err != nil {
+			t.Errorf("close SQLite KV: %v", err)
+		}
+	})
+
+	sqlInstance, ok := openedInstance.(*instance)
+	if !ok {
+		t.Fatalf("opened instance has type %T, want *instance", openedInstance)
+	}
+	_, err = sqlInstance.db.ExecContext(t.Context(), `CREATE TABLE nexss_storage_kv (
+		namespace TEXT NOT NULL,
+		key TEXT NOT NULL,
+		value BLOB NOT NULL,
+		expires_at BIGINT,
+		PRIMARY KEY (namespace, key)
+	)`)
+	if err != nil {
+		t.Fatalf("create KV schema: %v", err)
+	}
+
+	payload := json.RawMessage(`{"cost_micros":9007199254740993}`)
+	if err := sqlInstance.Set(t.Context(), "state", payload, 0); err != nil {
+		t.Fatalf("set JSON value: %v", err)
+	}
+	rawKV, err := storage.AssertRawJSONKV(openedInstance)
+	if err != nil {
+		t.Fatalf("assert RawJSONKV: %v", err)
+	}
+	raw, hit, err := rawKV.GetRawJSON(t.Context(), "state")
+	if err != nil || !hit {
+		t.Fatalf("GetRawJSON: hit=%t err=%v", hit, err)
+	}
+	if !bytes.Equal(raw, payload) {
+		t.Fatalf("raw JSON = %s, want %s", raw, payload)
+	}
+	raw[0] = '['
+	detached, hit, err := rawKV.GetRawJSON(t.Context(), "state")
+	if err != nil || !hit || !bytes.Equal(detached, payload) {
+		t.Fatalf("mutating returned bytes changed stored JSON: raw=%s hit=%t err=%v", detached, hit, err)
+	}
+
+	value, hit, err := sqlInstance.Get(t.Context(), "state")
+	if err != nil || !hit {
+		t.Fatalf("Get: hit=%t err=%v", hit, err)
+	}
+	if _, ok := value.(map[string]any); !ok {
+		t.Fatalf("generic Get returned %T, want map[string]any", value)
+	}
+
+	_, hit, err = rawKV.GetRawJSON(t.Context(), "missing")
+	if err != nil || hit {
+		t.Fatalf("missing GetRawJSON: hit=%t err=%v, want miss", hit, err)
+	}
+	if err := sqlInstance.Set(t.Context(), "expired", payload, 0); err != nil {
+		t.Fatalf("set value for expiry test: %v", err)
+	}
+	if _, err := sqlInstance.db.ExecContext(t.Context(), `UPDATE nexss_storage_kv SET expires_at = 1 WHERE namespace = ? AND key = ?`, sqlInstance.namespace, "expired"); err != nil {
+		t.Fatalf("expire test value: %v", err)
+	}
+	_, hit, err = rawKV.GetRawJSON(t.Context(), "expired")
+	if err != nil || hit {
+		t.Fatalf("expired GetRawJSON: hit=%t err=%v, want miss", hit, err)
+	}
+}
+
+func TestSQLiteGetRawJSONUsesTenantScope(t *testing.T) {
+	backend := NewBackend("sqlite", "sqlite", storage.KindKV, "path")
+	openedInstance, err := backend.Open(map[string]string{
+		"path":         filepath.Join(t.TempDir(), "raw-json-tenant.db"),
+		"tenant_scope": "tenant",
+	})
+	if err != nil {
+		t.Fatalf("open tenant-scoped SQLite KV: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := openedInstance.Close(); err != nil {
+			t.Errorf("close tenant-scoped SQLite KV: %v", err)
+		}
+	})
+	sqlInstance, ok := openedInstance.(*instance)
+	if !ok {
+		t.Fatalf("opened instance has type %T, want *instance", openedInstance)
+	}
+	_, err = sqlInstance.db.ExecContext(t.Context(), `CREATE TABLE nexss_storage_kv (
+		namespace TEXT NOT NULL,
+		key TEXT NOT NULL,
+		value BLOB NOT NULL,
+		expires_at BIGINT,
+		PRIMARY KEY (namespace, key)
+	)`)
+	if err != nil {
+		t.Fatalf("create KV schema: %v", err)
+	}
+	rawKV, err := storage.AssertRawJSONKV(openedInstance)
+	if err != nil {
+		t.Fatalf("assert RawJSONKV: %v", err)
+	}
+	payload := json.RawMessage(`{"tenant":"a"}`)
+	tenantA := xctx.WithTenantID(t.Context(), "tenant-a")
+	tenantB := xctx.WithTenantID(t.Context(), "tenant-b")
+	if err := sqlInstance.Set(tenantA, "state", payload, 0); err != nil {
+		t.Fatalf("set tenant A state: %v", err)
+	}
+	got, hit, err := rawKV.GetRawJSON(tenantA, "state")
+	if err != nil || !hit || !bytes.Equal(got, payload) {
+		t.Fatalf("tenant A raw state: raw=%s hit=%t err=%v", got, hit, err)
+	}
+	if got, hit, err = rawKV.GetRawJSON(tenantB, "state"); err != nil || hit {
+		t.Fatalf("tenant B read tenant A state: raw=%s hit=%t err=%v", got, hit, err)
+	}
+	if _, _, err := rawKV.GetRawJSON(t.Context(), "state"); err == nil {
+		t.Fatal("GetRawJSON without tenant context succeeded")
+	} else if appErr := xerr.From(err); appErr == nil || appErr.Kind != xerr.KindUnauthorized {
+		t.Fatalf("missing-tenant error = %v, want %v", appErr, xerr.KindUnauthorized)
 	}
 }

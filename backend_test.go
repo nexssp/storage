@@ -145,3 +145,14 @@ func TestRegistryCloseAttemptsAllInstancesAfterCancellation(t *testing.T) {
 		}
 	}
 }
+
+func TestAssertRawJSONKVRejectsNilInstance(t *testing.T) {
+	store, err := AssertRawJSONKV(nil)
+	if store != nil {
+		t.Fatalf("AssertRawJSONKV(nil) store = %v, want nil", store)
+	}
+	appErr, ok := errors.AsType[*xerr.AppError](err)
+	if !ok || appErr.Kind != xerr.KindBadRequest {
+		t.Fatalf("AssertRawJSONKV(nil) error = %v, want BadRequest", err)
+	}
+}

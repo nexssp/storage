@@ -322,6 +322,20 @@ func (i *instance) Get(ctx context.Context, key string) (value any, hit bool, re
 	return value, true, nil
 }
 
+// GetRawJSON returns the stored JSON bytes without decoding them into interface{}.
+// It uses the same tenant scoping and expiry handling as Get.
+func (i *instance) GetRawJSON(ctx context.Context, key string) (rawMessage json.RawMessage, hit bool, resultErr error) {
+	key, err := i.storageKey(ctx, key)
+	if err != nil {
+		return nil, false, err
+	}
+	raw, hit, err := i.getRaw(ctx, key)
+	if err != nil || !hit {
+		return nil, hit, err
+	}
+	return json.RawMessage(raw), true, nil
+}
+
 // getRaw reads a value by key. The caller must pass a key already transformed
 // by i.storageKey; this low-level method does not apply tenant scoping.
 func (i *instance) getRaw(ctx context.Context, key string) (raw []byte, hit bool, resultErr error) {
@@ -689,6 +703,7 @@ func TxFromContext(ctx context.Context) (*sql.Tx, bool) {
 var (
 	_ action.CacheLayer[any] = (*instance)(nil)
 	_ storage.AtomicKV       = (*instance)(nil)
+	_ storage.RawJSONKV      = (*instance)(nil)
 	_ storage.BlobStore      = (*blobInstance)(nil)
 	_ xfile.Resolver         = (*blobInstance)(nil)
 	_ action.TxRunner        = (*instance)(nil)
